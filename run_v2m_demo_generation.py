@@ -5,9 +5,9 @@
 
 The default pipeline is: 30 fps transcode -> YOLO26m person detection & tracking ->
 Pi4 camera -> SAM-3D-Body tokens -> FlowHMR generation. --static_camera skips
-camera estimation for a fixed camera using approximate intrinsics. Results land in
-output/<video name>/<ckpt name>.npz; the extracted features are kept next to it and reused
-when the same video is run again (e.g. with another checkpoint). --overwrite recomputes them.
+camera estimation for a fixed camera using approximate intrinsics. Results normally land in
+output/<video name>/<ckpt name>.npz. Different videos with the same stem get separate
+directories. Reruns reuse extracted features unless --overwrite is set.
 """
 import argparse
 import glob
@@ -20,6 +20,7 @@ import time
 from flowhmr.utils.perception_options import (
     CAMERA_WEIGHTS, DEFAULT_CAMERA, DEFAULT_DETECTOR, DETECTOR_WEIGHTS, camera_cache_suffixes,
 )
+from flowhmr.utils.video_cache import video_output_name
 
 import torch
 
@@ -67,7 +68,8 @@ def check_files(ckpt, *, static_camera=False, camera=DEFAULT_CAMERA, detector=DE
 
 def run_video(engine, video, args, tag, *, variant_tag=None):
     stem = os.path.splitext(os.path.basename(video))[0]
-    out_dir = os.path.join(OUTPUT_ROOT, stem)
+    output_name = video_output_name(video, OUTPUT_ROOT)
+    out_dir = os.path.join(OUTPUT_ROOT, output_name)
     if args.overwrite:
         suffixes = ["30fps.mp4", "bbox.npz"]
         for mode in CAMERA_WEIGHTS:
@@ -80,6 +82,7 @@ def run_video(engine, video, args, tag, *, variant_tag=None):
     refine = getattr(args, "refine", None)
     options = {"refine": refine} if refine else {}
     engine.process_video(video, OUTPUT_ROOT, seed=args.seed, cfg_scale=args.cfg_scale,
+                         output_name=output_name,
                          vggt_frame_interval=args.vggt_interval, static_camera=args.static_camera,
                          camera_backend=getattr(args, "camera", DEFAULT_CAMERA), sam_chunk_size=args.sam_chunk_size,
                          **options)

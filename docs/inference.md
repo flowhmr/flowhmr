@@ -13,6 +13,14 @@ Multiple files or directories are supported:
 python run_v2m_demo_generation.py a.mp4 b.mov my_videos/
 ```
 
+The CLI checks the video content before reusing a cache. For example, if
+`a/clip.mp4` and `b/clip.mp4` contain different videos, the first uses
+`output/clip/` and the second uses `output/clip-<12 hex digits>/`.
+The suffix comes from the video's SHA-256 digest. Replacing a video in place
+also selects a separate directory. Older directories without a `.source.sha256`
+marker are preserved. Check the printed output paths after upgrading.
+`--overwrite` only refreshes the selected video's cache.
+
 ## Options
 
 | Option | Default | Description |
