@@ -26,6 +26,30 @@ from .mmdit.query_batched_attention import (
 from .token_refiner import SingleTokenRefiner
 
 
+def _joint_attention(block, q, k, v, motion_len, attn_mask, attention_plan, return_attn, video_cache):
+    if attention_plan is not None:
+        return query_batched_attention(q, k, v, attention_plan)
+
+    # In one-way V2M attention the video queries can only attend to video
+    # tokens. Their outputs are constant for a fixed window and ODE time.
+    # Warmup (including checkpoint replay) uses full attention. Capture keeps
+    # all keys and values but needs only the motion rows of the query matrix.
+    if video_cache is not None and torch.cuda.is_current_stream_capturing():
+        motion = attention(
+            q[:, :motion_len], k, v, mode="torch", attn_mask=attn_mask[:, :, :motion_len],
+        )
+        return torch.cat((motion, video_cache[block]), dim=1)
+
+    result = attention(
+        q, k, v, mode="torch", attn_mask=attn_mask, batch_size=q.shape[0],
+        drop_rate=block.dropout if block.training else 0.0,
+        training=block.training, return_attn=return_attn,
+    )
+    if video_cache is not None and block not in video_cache:
+        video_cache[block] = result[:, motion_len:].detach().clone()
+    return result
+
+
 class MMDoubleStreamBlock(nn.Module):
     def __init__(
         self,
@@ -102,6 +126,7 @@ class MMDoubleStreamBlock(nn.Module):
         return_attn: bool = False,
         attn_collector: Optional[List[Tensor]] = None,
         attention_plan: Optional[AttentionPlan] = None,
+        video_cache: Optional[dict] = None,
     ) -> Tuple[Tensor, Tensor]:
         if attention_plan is not None and (self.training or return_attn):
             raise ValueError("An attention plan requires evaluation without attention-map output")
@@ -155,26 +180,9 @@ class MMDoubleStreamBlock(nn.Module):
         if not self.apply_rope_to_single_branch:
             q, k = self.rotary_emb.apply_rotary_emb(q, k)
 
-        bsz, total_len, _, _ = q.shape
         motion_len = motion_feat.shape[1]
-        text_len = text_feat.shape[1]
-        dropout_p = 0.0 if not self.training else self.dropout
-
-        ret = query_batched_attention(q, k, v, attention_plan) if attention_plan is not None else attention(
-            q,
-            k,
-            v,
-            mode="torch",  # TODO: support flash mode latter
-            drop_rate=dropout_p,
-            attn_mask=attn_mask,
-            causal=False,
-            cu_seqlens_q=None,
-            cu_seqlens_kv=None,
-            max_seqlen_q=None,
-            max_seqlen_kv=None,
-            batch_size=bsz,
-            training=self.training,
-            return_attn=return_attn,
+        ret = _joint_attention(
+            self, q, k, v, motion_len, attn_mask, attention_plan, return_attn, video_cache,
         )
         if isinstance(ret, tuple):
             attn_output, attn_w = ret
@@ -268,6 +276,7 @@ class MMSingleStreamBlock(nn.Module):
         return_attn: bool = False,
         attn_collector: Optional[List[Tensor]] = None,
         attention_plan: Optional[AttentionPlan] = None,
+        video_cache: Optional[dict] = None,
     ) -> Tensor:
         if attention_plan is not None and (self.training or return_attn):
             raise ValueError("An attention plan requires evaluation without attention-map output")
@@ -297,24 +306,8 @@ class MMSingleStreamBlock(nn.Module):
         if not self.apply_rope_to_single_branch:
             q, k = self.rotary_emb.apply_rotary_emb(q, k)
 
-        bsz, total_len = x_modulated.shape[:2]
-        dropout_p = 0.0 if not self.training else self.dropout
-
-        ret = query_batched_attention(q, k, v, attention_plan) if attention_plan is not None else attention(
-            q,
-            k,
-            v,
-            mode="torch",  # TODO: support flash mode latter
-            drop_rate=dropout_p,
-            attn_mask=attn_mask,
-            causal=False,
-            cu_seqlens_q=None,
-            cu_seqlens_kv=None,
-            max_seqlen_q=None,
-            max_seqlen_kv=None,
-            batch_size=bsz,
-            training=self.training,
-            return_attn=return_attn,
+        ret = _joint_attention(
+            self, q, k, v, split_len, attn_mask, attention_plan, return_attn, video_cache,
         )
         if isinstance(ret, tuple):
             attn_output, attn_w = ret
@@ -450,33 +443,8 @@ class HunyuanMotionMMDiT(nn.Module):
         self.narrowband_tm_length = kwargs.get("narrowband_tm_length", 0.0)  # T→M: 0=disabled, -1=full, >0=window(frames)
         self.narrowband_tt_length = kwargs.get("narrowband_tt_length", None)  # T→T: None=follow v2m_length
 
-    def forward(
-        self,
-        x: Tensor,
-        ctxt_input: Union[Tensor, Dict[str, Tensor]],
-        vtxt_input: Tensor,
-        timesteps: Tensor,
-        x_mask_temporal: Tensor,
-        ctxt_mask_temporal: Tensor,
-        cond_mask_prob: float = 0.0,
-        **kwargs,
-    ) -> Tensor:
+    def _prepare_condition(self, motion_feat, ctxt_input, vtxt_input, timesteps, x_mask_temporal, ctxt_mask_temporal):
         device = get_module_device(self)
-
-        origin_x = x
-        motion_feat = self.input_encoder(x)
-        origin_feat = motion_feat
-        if self.insert_start_token:
-            start_token = self.start_token[None].repeat(motion_feat.shape[0], 1, 1)
-            motion_feat = torch.cat((start_token, motion_feat), dim=1)
-            x_mask_temporal = torch.cat(
-                [
-                    torch.ones_like(x_mask_temporal[:, :1], dtype=torch.bool),
-                    x_mask_temporal,
-                ],
-                dim=1,
-            )
-
         timestep_feat = self.timestep_encoder(timesteps)
         if vtxt_input is None:
             vtxt_input = torch.zeros((motion_feat.shape[0], 1, self.vtxt_input_dim), device=device)
@@ -589,7 +557,7 @@ class HunyuanMotionMMDiT(nn.Module):
             raise ValueError(f"Unsupported mask mode: {self.mask_mode}")
 
         # precompute shared attention masks (broadcastable over heads)
-        bsz = x.shape[0]
+        bsz = motion_feat.shape[0]
         motion_len = motion_feat.shape[1]
         text_len = ctxt_feat.shape[1]
         total_len = motion_len + text_len
@@ -606,14 +574,67 @@ class HunyuanMotionMMDiT(nn.Module):
             device=device,
             disable_tm=not tm_in_seq_mask,
         )
+        attn_mask_single = None if attention_plan is not None else self._build_smm_attn_mask_shared(
+            bsz=bsz,
+            split_len=motion_len,
+            total_len=total_len,
+            dtype=mask_dtype,
+            key_padding_mask=seq_key_padding_mask,
+            attn_mask=seq_mask,
+            device=device,
+            disable_tm=not tm_in_seq_mask,
+        )
+        return timestep_feat, adapter, ctxt_feat, attn_mask_double, attn_mask_single, attention_plan
+
+    def forward(
+        self,
+        x: Tensor,
+        ctxt_input: Union[Tensor, Dict[str, Tensor]],
+        vtxt_input: Tensor,
+        timesteps: Tensor,
+        x_mask_temporal: Tensor,
+        ctxt_mask_temporal: Tensor,
+        cond_mask_prob: float = 0.0,
+        condition_cache: Optional[dict] = None,
+        **kwargs,
+    ) -> Tensor:
+        motion_feat = self.input_encoder(x)
+        origin_feat = motion_feat
+        if self.insert_start_token:
+            start_token = self.start_token[None].repeat(motion_feat.shape[0], 1, 1)
+            motion_feat = torch.cat((start_token, motion_feat), dim=1)
+            x_mask_temporal = torch.cat(
+                [
+                    torch.ones_like(x_mask_temporal[:, :1], dtype=torch.bool),
+                    x_mask_temporal,
+                ],
+                dim=1,
+            )
+
+        # A frozen, dropout-free denoiser can reuse these tensors for the same
+        # video window and ODE time. Only the motion latent varies across solves.
+        if condition_cache is not None and "inputs" in condition_cache:
+            condition = condition_cache["inputs"]
+        else:
+            condition = self._prepare_condition(
+                motion_feat, ctxt_input, vtxt_input, timesteps, x_mask_temporal, ctxt_mask_temporal,
+            )
+            if condition_cache is not None:
+                condition_cache["inputs"] = condition
+        timestep_feat, adapter, ctxt_feat, attn_mask_double, attn_mask_single, attention_plan = condition
+
+        video_cache = None
+        if condition_cache is not None and self.mask_mode == "narrowband_v2m" and self.narrowband_tm_length == 0:
+            video_cache = condition_cache.setdefault("video_attention", {})
+
         for i_layer, mod in enumerate(self.double_blocks):
             if self.gradient_checkpointing and self.training:
                 motion_feat, ctxt_feat = torch.utils.checkpoint.checkpoint(
                     lambda m, t, a, am, _mod=mod: _mod(
-                        motion_feat=m, text_feat=t, adapter=a, attn_mask=am
+                        motion_feat=m, text_feat=t, adapter=a, attn_mask=am, video_cache=video_cache,
                     ),
                     motion_feat, ctxt_feat, adapter, attn_mask_double,
-                    use_reentrant=False,
+                    use_reentrant=False, preserve_rng_state=condition_cache is None,
                 )
             else:
                 motion_feat, ctxt_feat = mod(
@@ -624,27 +645,16 @@ class HunyuanMotionMMDiT(nn.Module):
                     attention_plan=attention_plan,
                 )
 
-        # precompute shared attention masks for single stream blocks too
         split_len = motion_feat.shape[1]
         x = torch.cat((motion_feat, ctxt_feat), 1)
-        attn_mask_single = None if attention_plan is not None else self._build_smm_attn_mask_shared(
-            bsz=bsz,
-            split_len=split_len,
-            total_len=total_len,
-            dtype=mask_dtype,
-            key_padding_mask=seq_key_padding_mask,
-            attn_mask=seq_mask,
-            device=device,
-            disable_tm=not tm_in_seq_mask,
-        )
         for i_layer, mod in enumerate(self.single_blocks):
             if self.gradient_checkpointing and self.training:
                 x = torch.utils.checkpoint.checkpoint(
                     lambda inp, a, am, _mod=mod: _mod(
-                        x=inp, split_len=split_len, adapter=a, attn_mask=am
+                        x=inp, split_len=split_len, adapter=a, attn_mask=am, video_cache=video_cache,
                     ),
                     x, adapter, attn_mask_single,
-                    use_reentrant=False,
+                    use_reentrant=False, preserve_rng_state=condition_cache is None,
                 )
             else:
                 x = mod(

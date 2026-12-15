@@ -77,14 +77,24 @@ def run_video(engine, video, args, tag, *, variant_tag=None):
             if os.path.exists(path):
                 os.remove(path)
 
+    refine = getattr(args, "refine", None)
+    options = {"refine": refine} if refine else {}
     engine.process_video(video, OUTPUT_ROOT, seed=args.seed, cfg_scale=args.cfg_scale,
                          vggt_frame_interval=args.vggt_interval, static_camera=args.static_camera,
-                         camera_backend=getattr(args, "camera", DEFAULT_CAMERA), sam_chunk_size=args.sam_chunk_size)
+                         camera_backend=getattr(args, "camera", DEFAULT_CAMERA), sam_chunk_size=args.sam_chunk_size,
+                         **options)
 
     # process_video writes <stem>_seed<k>_origin.* (raw) and, with post-processing,
-    # <stem>_seed<k>.*; keep the final one as <tag>.* and drop the other.
+    # <stem>_seed<k>.*; D-Flow keeps both the original and the refined motion.
     gen = os.path.join(out_dir, f"{stem}_seed{args.seed}")
-    final = gen if engine.postprocess is not None else gen + "_origin"
+    if refine == "dflow":
+        for ext in (".npz", ".fbx"):
+            if os.path.isfile(gen + "_origin" + ext):
+                os.replace(gen + "_origin" + ext, os.path.join(out_dir, tag + "_dflow_origin" + ext))
+        tag += "_dflow"
+        if variant_tag:
+            variant_tag += "_dflow"
+    final = gen if engine.postprocess is not None or refine else gen + "_origin"
     if not os.path.isfile(final + ".npz"):
         raise FileNotFoundError(f"generation output missing: {final}.npz")
     for ext in (".npz", ".fbx"):
@@ -117,9 +127,12 @@ def parse_args():
     p.add_argument("--cfg_scale", type=float, default=1.0)
     p.add_argument("--steps", type=int, default=None,
                    help="flow-matching ODE steps (default: from config, 20)")
-    p.add_argument("--postprocess", action="store_true",
-                   help="apply RGBMocap contact planning and anatomical IK (see docs/install.md) "
-                        "(off: raw model output)")
+    refinement = p.add_mutually_exclusive_group()
+    refinement.add_argument("--refine", choices=["dflow"],
+                            help="optimize motion on flat ground via truncated D-Flow")
+    refinement.add_argument("--postprocess", action="store_true",
+                            help="apply RGBMocap contact planning and anatomical IK (see docs/install.md) "
+                                 "(off: raw model output)")
     p.add_argument("--detector", choices=DETECTOR_WEIGHTS, default=DEFAULT_DETECTOR,
                    help="person detector (default: %(default)s)")
     camera_group = p.add_mutually_exclusive_group()

@@ -28,6 +28,7 @@ python run_v2m_demo_generation.py a.mp4 b.mov my_videos/
 | `--static_camera` | off | Alias for `--camera static` |
 | `--camera_interval` / `--vggt_interval` | `1` | Sample every N frames with VGGT or Pi4 and interpolate the tracked frames |
 | `--sam_chunk_size` | `16` | Frames per SAM body batch; hand batch is automatically twice this size |
+| `--refine dflow` | off | [Refine motion on flat ground](dflow.md) and save both outputs. Mutually exclusive with `--postprocess`. |
 | `--postprocess` | off | Enable RGBMocap contact planning and anatomical IK ([installation](install.md#optional-post-processing)) |
 | `--overwrite` | off | Recompute cached preprocessing and features |
 
@@ -54,7 +55,7 @@ python run_v2m_demo_generation.py video.mp4 --detector yolo26m --camera pi4 --ca
 python run_v2m_demo_generation.py video.mp4 --camera simplevo
 ```
 
-The Web Settings expose the same **Person detector** and **Camera** choices. Each CLI
+The Web Settings expose the same **Person detector** and **Camera** choices. By default, each CLI
 run updates the standard checkpoint-named motion file and keeps a backend-named copy
 for comparisons, e.g. `flowhmr_latest_yolox_vggt.npz`.
 
@@ -89,6 +90,8 @@ these variables. Model YAML attention settings take precedence over environment 
 
 Results: `output/<video stem>/<checkpoint stem>.npz`, plus `.fbx` when the FBX SDK
 is installed. Nonzero seeds add `_seed<N>` to the filename.
+With [D-Flow](dflow.md), the CLI appends `_dflow_origin` and `_dflow` to the
+initial and refined filenames respectively.
 
 See [parameters](params.md) for configuration details and
 [performance](performance.md) for timing and VRAM comparisons.

@@ -834,9 +834,30 @@ class V2MInferenceEngine:
         return {"sam_tokens": sam_tokens}
 
     # Stage 4: Generation
+    def _generate_motion(self, feature, length, seed, cfg_scale, refine, step_callback=None):
+        if refine == "dflow":
+            if self.postprocess is not None:
+                raise ValueError("Choose either D-Flow or post-processing")
+            from .dflow_refine import refine_motion
+
+            return refine_motion(
+                self.pipeline, feature, length, seed=seed, cfg_scale=cfg_scale,
+                step_callback=step_callback,
+            )
+        if refine is not None:
+            raise ValueError(f"Unknown refinement: {refine}")
+
+        with torch.no_grad():
+            output = self.pipeline.generate(
+                feature=feature, seeds=[seed], length=length, cfg_scale=cfg_scale,
+                step_callback=step_callback,
+            )
+        origin = {k: v.clone() if isinstance(v, Tensor) else v for k, v in output.items()}
+        return output, origin
+
     def run_generation(self, sam_tokens: Tensor, sub_dir: str, video_name: str, *,
                        seed: int = 0, cfg_scale: float = 1.0,
-                       export_mesh: bool = True,
+                       export_mesh: bool = True, refine: Optional[str] = None,
                        progress_cb: Callable[[int, str], None] = None) -> dict:
         T = sam_tokens.shape[0]
 
@@ -847,18 +868,13 @@ class V2MInferenceEngine:
         feature_dict = build_feature_dict(sam_tokens, camera_RT, self.device)
         print(f"  [generation] Feature dict: { {k: tuple(v.shape) for k, v in feature_dict.items()} }")
 
-        with torch.no_grad():
-            output = self.pipeline.generate(
-                feature=feature_dict,
-                seeds=[seed],
-                length=T,
-                cfg_scale=cfg_scale,
-            )
+        output, origin_output = self._generate_motion(
+            feature_dict, T, seed, cfg_scale, refine,
+        )
 
         print(f"  [generation] Output: { {k: tuple(v.shape) for k, v in output.items() if isinstance(v, Tensor)} }")
         _cb(progress_cb, 50, "ODE sampling done, exporting")
 
-        origin_output = {k: v.clone() if isinstance(v, Tensor) else v for k, v in output.items()}
         with torch.no_grad():
             first_rot6d = origin_output["rot6d"][:, :1]
             first_shapes = origin_output["shapes"]
@@ -881,9 +897,10 @@ class V2MInferenceEngine:
         fbx_path = origin_fbx_path
         if self.postprocess is not None:
             output = self.postprocess.run(output)
+        if self.postprocess is not None or refine == "dflow":
             fbx_path = os.path.join(sub_dir, f"{video_name}_seed{seed}.fbx")
             save_fbx(output, length=T, output_path=fbx_path, save_npz=True, export_mesh=export_mesh)
-        _cb(progress_cb, 95, "Post-processed FBX saved")
+            _cb(progress_cb, 95, "Refined motion saved")
 
         print(f"  [generation] Done ({time.time() - t0:.1f}s)")
         _cb(progress_cb, 100, "Generation complete")
@@ -902,7 +919,7 @@ class V2MInferenceEngine:
                       person_selector: Callable = None,
                       progress_callback: Callable[[StageName, int, str], None] = None,
                       cancel_check: Callable[[], None] = None,
-                      sam_chunk_size: int = 16) -> str:
+                      sam_chunk_size: int = 16, refine: Optional[str] = None) -> str:
         """Video -> SMPL-H motion.
 
         static_camera: skip camera estimation and use a fixed pose with default intrinsics.
@@ -1150,18 +1167,11 @@ class V2MInferenceEngine:
         )
         feature_dict = build_feature_dict(sam_tokens, camera_RT, self.device)
 
-        with torch.no_grad():
-            output = self.pipeline.generate(
-                feature=feature_dict,
-                seeds=[seed],
-                length=T,
-                cfg_scale=cfg_scale,
-                step_callback=cancel_check,
-            )
+        output, origin_output = self._generate_motion(
+            feature_dict, T, seed, cfg_scale, refine, cancel_check,
+        )
         _pcb(StageName.GENERATION, 50, "ODE sampling done, exporting")
 
-        origin_output = {k: v.clone() if isinstance(v, Tensor) else v
-                        for k, v in output.items()}
         with torch.no_grad():
             first_rot6d = origin_output["rot6d"][:, :1]
             first_shapes = origin_output["shapes"]
@@ -1182,6 +1192,7 @@ class V2MInferenceEngine:
 
         if self.postprocess is not None:
             output = self.postprocess.run(output)
+        if self.postprocess is not None or refine == "dflow":
             save_fbx(output, length=T, output_path=final_fbx_path,
                      save_npz=True, export_mesh=True)
         _pcb(StageName.GENERATION, 100, "Generation complete")
