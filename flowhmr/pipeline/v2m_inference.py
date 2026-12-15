@@ -15,6 +15,7 @@ from torch import Tensor
 from flowhmr.utils.perception_options import (
     CAMERA_WEIGHTS, DEFAULT_CAMERA, DEFAULT_DETECTOR, DETECTOR_WEIGHTS, camera_cache_suffixes,
 )
+from flowhmr.utils.video_cache import video_output_name
 
 
 # Enums & Dataclasses
@@ -894,6 +895,7 @@ class V2MInferenceEngine:
         }
 
     def process_video(self, video_path: str, output_dir: str, *,
+                      output_name: Optional[str] = None,
                       seed: int = 0, cfg_scale: float = 1.0,
                       max_frames: int = None,
                       vggt_frame_interval: int = 1,
@@ -905,6 +907,8 @@ class V2MInferenceEngine:
                       sam_chunk_size: int = 16) -> str:
         """Video -> SMPL-H motion.
 
+        output_name: use a directory already reserved for this input (e.g. a Web job).
+        Otherwise, select a directory by video stem and content.
         static_camera: skip camera estimation and use a fixed pose with default intrinsics.
         sam_chunk_size: frames per SAM body pass; both hands are batched together.
 
@@ -926,7 +930,7 @@ class V2MInferenceEngine:
 
         vggt_frame_interval = max(1, int(vggt_frame_interval))
         video_name = os.path.splitext(os.path.basename(video_path))[0]
-        sub_dir = os.path.join(output_dir, video_name)
+        sub_dir = os.path.join(output_dir, output_name or video_output_name(video_path, output_dir))
         os.makedirs(sub_dir, exist_ok=True)
 
         bbox_npz_path = os.path.join(sub_dir, f"{video_name}_bbox.npz")
@@ -1117,7 +1121,9 @@ class V2MInferenceEngine:
                 frame_batch_size=sam_chunk_size,
             )
 
-            tokens = tokens_full[s:e + 1].contiguous().cpu().to(torch.float32)
+            # torch.save serializes a view's entire storage, including any unused prefix.
+            tokens = tokens_full[s:e + 1].to(device="cpu", dtype=torch.float32, copy=s > 0).contiguous()
+            del tokens_full
             if tokens.shape != (t_track, 3072):
                 raise ValueError(
                     f"SAM returned {tuple(tokens.shape)} for track [{s},{e}], "
@@ -1202,7 +1208,7 @@ class V2MInferenceEngine:
                 sub_dir = self.process_video(video_path, output_dir, **kwargs)
                 elapsed = time.time() - t_video
                 results.append((video_name, "ok", elapsed, None))
-                print(f"  [{video_name}] ok ({elapsed:.1f}s)")
+                print(f"  [{video_name}] ok ({elapsed:.1f}s) -> {sub_dir}")
             except Exception as e:
                 elapsed = time.time() - t_video
                 results.append((video_name, "failed", elapsed, str(e)))

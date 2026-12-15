@@ -169,7 +169,8 @@ class Sam3DTokenExtractor:
                 self.estimator, images[start:stop], boxes[start:stop], cameras[start:stop],
                 gpu_preprocess=gpu_preprocess, merge_hands=True,
             ))
-        return torch.cat(tokens)
+        # Video extraction already feeds one chunk per call.
+        return tokens[0] if len(tokens) == 1 else torch.cat(tokens)
 
     def close(self):
         """Remove this wrapper's hooks without changing the underlying model."""
@@ -289,7 +290,8 @@ class Sam3DTokenExtractor:
                         frame_batch_size=batch_size,
                         use_gpu_preprocess=use_gpu_preprocess,
                     )
-                feats.extend(tokens[:, :token_dim].unbind(0))
+                # Keep chunks intact instead of creating a Python tensor per frame.
+                feats.append(tokens[:, :token_dim])
                 i = stop
                 _call_progress(progress_cb, "sam", i, pbar_total, "sam: running")
                 if i % 10 == 0 or i == pbar_total:
@@ -306,11 +308,11 @@ class Sam3DTokenExtractor:
                     break
         finally:
             cap.release()
-            _call_progress(progress_cb, "sam", len(feats), pbar_total, "sam: done")
+            _call_progress(progress_cb, "sam", i, pbar_total, "sam: done")
 
         if len(feats) == 0:
             raise ValueError(f"no frames extracted from video: {video_path}")
-        return torch.stack(feats, dim=0)
+        return torch.cat(feats, dim=0)
 
     # Debug: visualize SAM outputs to video
     def debug_sam_video(

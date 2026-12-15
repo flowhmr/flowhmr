@@ -444,6 +444,7 @@ def run_job(job_id):
     ENGINE.postprocess = get_postprocess() if params["postprocess"] else None
     sub_dir = ENGINE.process_video(
         input_video(job_id), job_dir(job_id), seed=params["seed"], cfg_scale=params["cfg_scale"],
+        output_name=SUB,  # Each job has its own directory, including reruns of legacy jobs.
         max_frames=None if params["auto_frames"] else params["max_frames"],
         vggt_frame_interval=params["vggt_interval"],
         static_camera=params.get("static_camera", False),

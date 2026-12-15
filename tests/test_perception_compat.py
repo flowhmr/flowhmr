@@ -87,9 +87,11 @@ class PerceptionCompatibilityTest(unittest.TestCase):
 
         engine = SimpleNamespace(postprocess=None, process_video=generate)
         with TemporaryDirectory() as tmp, patch.object(cli, "OUTPUT_ROOT", tmp):
+            video = Path(tmp) / "clip.mp4"
+            video.touch()
             for camera in ("pi4", "vggt"):
                 args.camera = camera
-                output = cli.run_video(engine, "clip.mp4", args, "motion", variant_tag=f"motion_{camera}")
+                output = cli.run_video(engine, video, args, "motion", variant_tag=f"motion_{camera}")
                 self.assertEqual(Path(output), Path(tmp) / "clip/motion.npz")
                 with np.load(output) as data:
                     self.assertEqual(str(data["camera"]), camera)
